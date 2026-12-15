@@ -17,6 +17,14 @@
 #
 # EXPRAM=0 leaves RAM bank 1 ($10000000) empty (default 8: 8 MB fitted).
 # CLOCK=25, 33, 40 or 50 sets the CPU clock in MHz (default 40).
+# FPU=1 fits an MC68882 floating-point coprocessor (default 0: none).
+# CFCS1=1 wires the CF's /CS1 to A4: alternate status at $AE001C (default 0).
+# CFIRQ=1 wires the CF's INTRQ to IPL 4, auto-vectored (default 0).
+# ACRTC=1 fits the ACRTC-3 video card and opens a window for its screen
+#   (default 0: no card, no window).  The window is also a serial keyboard
+#   on SER2 (230400 baud).  To have Mega-DOS put its console on the screen
+#   (input from SER2, i.e. that window), fit jumper IP5 too:
+#           ACRTC=1 JUMPERS="0 1 2 5" ./sbc3-term.sh
 #
 # Ctrl-] quits.  Everything else (including Ctrl-C) goes to the SBC.
 # Set MAME=/path/to/sbc3 if the emulator isn't in the current directory.
@@ -28,6 +36,10 @@ BAUD=${BAUD:-230400}
 JUMPERS=${JUMPERS-0 1 2}
 EXPRAM=${EXPRAM:-8}
 CLOCK=${CLOCK:-40}
+FPU=${FPU:-0}
+CFCS1=${CFCS1:-0}
+CFIRQ=${CFIRQ:-0}
+ACRTC=${ACRTC:-0}
 CFGDIR=${CFGDIR:-cfg-term}
 
 command -v socat >/dev/null 2>&1 || { echo "needs socat (apt install socat / brew install socat)" >&2; exit 1; }
@@ -68,6 +80,23 @@ case $CLOCK in
 	40) clk=0 ;; 25) clk=16 ;; 33) clk=32 ;; 50) clk=48 ;;
 	*) echo "CLOCK must be 25, 33, 40 or 50" >&2; exit 1 ;;
 esac
+case $FPU in
+	0) fpu=0 ;; 1) fpu=128 ;;
+	*) echo "FPU must be 0 or 1" >&2; exit 1 ;;
+esac
+case $CFCS1 in
+	0) cs1=0 ;; 1) cs1=64 ;;
+	*) echo "CFCS1 must be 0 or 1" >&2; exit 1 ;;
+esac
+case $CFIRQ in
+	0|1) cfirq=$CFIRQ ;;
+	*) echo "CFIRQ must be 0 or 1" >&2; exit 1 ;;
+esac
+case $ACRTC in
+	0) acrtc=0; video="-video none"; ser2= ;;
+	1) acrtc=256; video="-window"; ser2="-rs232b keyboard" ;;
+	*) echo "ACRTC must be 0 or 1" >&2; exit 1 ;;
+esac
 mkdir -p "$CFGDIR"
 cat >"$CFGDIR/sbc3.cfg" <<EOF
 <?xml version="1.0"?>
@@ -79,6 +108,10 @@ cat >"$CFGDIR/sbc3.cfg" <<EOF
 $jumper_cfg            <port tag=":CONFIG" type="CONFIG" mask="2" defvalue="2" value="$exp" />
             <port tag=":CONFIG" type="CONFIG" mask="2" defvalue="0" value="$exp" />
             <port tag=":CONFIG" type="CONFIG" mask="48" defvalue="0" value="$clk" />
+            <port tag=":CONFIG" type="CONFIG" mask="128" defvalue="0" value="$fpu" />
+            <port tag=":CONFIG" type="CONFIG" mask="64" defvalue="0" value="$cs1" />
+            <port tag=":CONFIG" type="CONFIG" mask="1" defvalue="0" value="$cfirq" />
+            <port tag=":CONFIG" type="CONFIG" mask="256" defvalue="0" value="$acrtc" />
         </input>
     </system>
 </mameconfig>
@@ -88,13 +121,13 @@ EOF
 # messages go to $LOG so they don't mix with the SBC's console.
 (
 	sleep 1
-	exec "$MAME" sbc3 -cfg_directory "$CFGDIR" -video none -sound none -skip_gameinfo \
-		-rs232a null_modem -bitb socket.127.0.0.1:$PORT "$@"
+	exec "$MAME" sbc3 -cfg_directory "$CFGDIR" $video -sound none -skip_gameinfo \
+		-rs232a null_modem -bitb socket.127.0.0.1:$PORT $ser2 "$@"
 ) >"$LOG" 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null' EXIT INT TERM
 
-echo "SBC3 console at $BAUD baud, jumpers fitted: ${JUMPERS:-none}, RAM bank 1: ${EXPRAM} MB, CPU ${CLOCK} MHz (Ctrl-] to quit; MAME messages in $LOG)"
+echo "SBC3 console at $BAUD baud, jumpers fitted: ${JUMPERS:-none}, RAM bank 1: ${EXPRAM} MB, CPU ${CLOCK} MHz$([ $FPU = 1 ] && echo ' + MC68882')$([ $ACRTC = 1 ] && echo ' + ACRTC-3') (Ctrl-] to quit; MAME messages in $LOG)"
 # Raw terminal: keys go straight through; Ctrl-] is the escape.
 socat -,raw,echo=0,escape=0x1d TCP-LISTEN:$PORT,bind=127.0.0.1,reuseaddr
 stty sane 2>/dev/null

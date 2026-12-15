@@ -2907,6 +2907,19 @@ int m68000_musashi_device::perform_fsave(u32 addr, int inc)
 		}
 	}
 
+	if (m_fpu_68882)
+	{
+		// 68882 IDLE: format longword (size $38) and 56 bytes of
+		// internal state, ending with the BIU flags.  Software tells a
+		// 68882 from a 68881 by this size.
+		const u32 start = inc ? addr : addr - 15*4;
+		m68ki_write_32(start, 0x20380000);
+		for (int i = 1; i < 14; i++)
+			m68ki_write_32(start + i*4, 0);
+		m68ki_write_32(start + 14*4, 0x70000000);
+		return inc ? 15*4 : -15*4;
+	}
+
 	if (inc)
 	{
 		// 68881 IDLE, version 0x1f

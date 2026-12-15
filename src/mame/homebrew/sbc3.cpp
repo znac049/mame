@@ -5,7 +5,8 @@
     SBC3 -- homebrew 68030 single-board computer
 
     Hardware:
-      MC68030 @ 40 MHz (no FPU); 25, 33 or 50 MHz by configuration switch
+      MC68030 @ 40 MHz; 25, 33 or 50 MHz by configuration switch
+      Optional MC68882 FPU (configuration switch, default not fitted)
       8 MB RAM at $000000 (after reset, the first 8 bytes read the ROM's
           reset vectors until the first access to the ROM)
       RAM bank 1: 8 MB at $10000000 (configuration switch: fitted or
@@ -35,6 +36,14 @@
           writes set 4 or 8 digits.  Only A0-A1 are decoded within the
           64K page.  The board's documentation doesn't describe reads;
           here they return $FF and don't bus-error.
+      Optional Mega-Micros ACRTC-3 video card (configuration switch):
+          HD63484 ACRTC at $AA0000 (RS = A1: $AA0000 address register /
+          status, $AA0002 data; 16-bit accesses), 2CLK = 25.175 MHz / 4
+          from the GMIC, in dual access mode with 512 KB of video RAM
+          (64 bits wide through two GVACs, 4 bits a pixel); KDA0476
+          RAMDAC at $A90000 (RS0 = A1, RS1 = A2, data on the low byte),
+          P0-P3 from the GVACs, P4-P7 tied low.  The ACRTC's interrupt
+          isn't wired.  Only A1-A2 are decoded within each 64K page.
 
     Interrupt acknowledge, as decoded by the board:
       level 1  PI/T timer vector (TIVR) when PC7 is TIACK (TCR 10x);
@@ -65,6 +74,10 @@
 #include "machine/ds1307.h"
 #include "machine/mc68681.h"
 #include "machine/ram.h"
+#include "video/hd63484.h"
+
+#include "emupal.h"
+#include "screen.h"
 
 #include "multibyte.h"
 
@@ -85,6 +98,8 @@ public:
 		, m_pit(*this, "pit")
 		, m_ata(*this, "ata")
 		, m_rtc(*this, "rtc")
+		, m_acrtc(*this, "acrtc")
+		, m_screen(*this, "screen")
 		, m_config(*this, "CONFIG")
 		, m_links(*this, "LINKS")
 		, m_hex_digits(*this, "digit%u", 0U)
@@ -96,6 +111,7 @@ public:
 protected:
 	virtual void machine_start() override ATTR_COLD;
 	virtual void machine_reset() override ATTR_COLD;
+	virtual void device_post_load() override;
 
 private:
 	void mem_map(address_map &map) ATTR_COLD;
@@ -117,6 +133,10 @@ private:
 	u32 hexdisp_r(offs_t offset, u32 mem_mask);
 	void hexdisp_w(offs_t offset, u32 data, u32 mem_mask);
 	void hexdisp_update();
+	u8 dac_r(offs_t offset);
+	void dac_w(offs_t offset, u8 data);
+	void acrtc_vram_map(address_map &map) ATTR_COLD;
+	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
 	DECLARE_QUICKLOAD_LOAD_MEMBER(quickload_cb);
 
@@ -127,6 +147,8 @@ private:
 	required_device<pit68230_device> m_pit;
 	required_device<ata_interface_device> m_ata;
 	required_device<i2c_ds1307_device> m_rtc;
+	required_device<hd63484_device> m_acrtc;
+	required_device<screen_device> m_screen;
 	required_ioport m_config;
 	required_ioport m_links;
 	output_finder<8> m_hex_digits;
@@ -140,6 +162,17 @@ private:
 	bool m_exp_mapped = false;
 	static constexpr u32 HEXDISP_BASE = 0x00ab0000;
 	bool m_hexdisp_mapped = false;
+	static constexpr u32 ACRTC_BASE = 0x00aa0000;
+	static constexpr u32 RAMDAC_BASE = 0x00a90000;
+	bool m_acrtc_mapped = false;
+	bitmap_ind16 m_acrtc_bitmap;
+	rgb_t m_dac_pen[256];
+	u8 m_dac_rgb[256 * 3];      // 6-bit values, R G B per entry
+	u8 m_dac_windex = 0;        // write address and its R/G/B step
+	u8 m_dac_wstep = 0;
+	u8 m_dac_rindex = 0;        // read address and its R/G/B step
+	u8 m_dac_rstep = 0;
+	u8 m_dac_mask = 0xff;
 	u32 m_hexdisp = 0;          // latched value, digit 1 in bits 31-28
 	u8 m_hexdisp_valid = 0;     // which bytes have been written since power-on
 	u8 m_pcddr = 0;
@@ -259,6 +292,103 @@ void sbc3_state::hexdisp_update()
 	}
 	for (int b = 0; b < 32; b++)
 		m_hex_bits[b] = BIT(m_hexdisp_valid, 3 - b / 8) ? BIT(m_hexdisp, b) : 0;
+}
+
+
+/***************************************************************************
+    Mega-Micros ACRTC-3 video card
+
+    The HD63484 draws into 512 KB of DRAM and the GVACs shift it out four
+    bits a pixel, the first pixel of each word in its low nibble.  The
+    RAMDAC (KDA0476, Bt476-compatible) turns those four bits into one of
+    the first 16 of its 256 colours, through its pixel mask.
+
+    RAMDAC registers (RS1:RS0): 0 write address, 1 colour data (R, G, B in
+    turn, 6 bits each, then the address steps on), 2 pixel mask, 3 read
+    address.
+***************************************************************************/
+
+void sbc3_state::acrtc_vram_map(address_map &map)
+{
+	// 512 KB (256K words); the ACRTC's 20-bit word address wraps on it
+	map(0x00000, 0x3ffff).mirror(0xc0000).ram();
+}
+
+u8 sbc3_state::dac_r(offs_t offset)
+{
+	switch (offset & 3)
+	{
+	case 0:
+		return m_dac_windex;
+	case 1:
+	{
+		const u8 data = m_dac_rgb[m_dac_rindex * 3 + m_dac_rstep];
+		if (!machine().side_effects_disabled() && ++m_dac_rstep == 3)
+		{
+			m_dac_rstep = 0;
+			m_dac_rindex++;
+		}
+		return data;
+	}
+	case 2:
+		return m_dac_mask;
+	default:
+		return m_dac_rindex;
+	}
+}
+
+void sbc3_state::dac_w(offs_t offset, u8 data)
+{
+	switch (offset & 3)
+	{
+	case 0:
+		m_dac_windex = data;
+		m_dac_wstep = 0;
+		break;
+	case 1:
+		m_dac_rgb[m_dac_windex * 3 + m_dac_wstep] = data & 0x3f;
+		if (++m_dac_wstep == 3)
+		{
+			const u8 *c = &m_dac_rgb[m_dac_windex * 3];
+			m_dac_pen[m_dac_windex] = rgb_t(pal6bit(c[0]), pal6bit(c[1]), pal6bit(c[2]));
+			m_dac_wstep = 0;
+			m_dac_windex++;
+		}
+		break;
+	case 2:
+		m_dac_mask = data;
+		break;
+	default:
+		m_dac_rindex = data;
+		m_dac_rstep = 0;
+		break;
+	}
+}
+
+u32 sbc3_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
+{
+	if (!m_acrtc_mapped)
+	{
+		bitmap.fill(rgb_t::black(), cliprect);
+		return 0;
+	}
+
+	// The ACRTC works out its split screens from the top of the area it's
+	// given, so always draw the whole visible area.
+	const rectangle &vis = screen.visible_area();
+	if (m_acrtc_bitmap.width() <= vis.right() || m_acrtc_bitmap.height() <= vis.bottom())
+		m_acrtc_bitmap.allocate(std::max(vis.right() + 1, 1024), std::max(vis.bottom() + 1, 1024));
+	m_acrtc_bitmap.fill(0, vis);
+	m_acrtc->update_screen(screen, m_acrtc_bitmap, vis);
+
+	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+	{
+		const u16 *src = &m_acrtc_bitmap.pix(y);
+		u32 *dst = &bitmap.pix(y);
+		for (int x = cliprect.left(); x <= cliprect.right(); x++)
+			dst[x] = m_dac_pen[(src[x] & 0x0f) & m_dac_mask];
+	}
+	return 0;
 }
 
 
@@ -568,6 +698,21 @@ void sbc3_state::machine_start()
 	save_item(NAME(m_tcr));
 	save_item(NAME(m_pit_tirq));
 	save_item(NAME(m_rtc_sda));
+
+	std::fill(std::begin(m_dac_rgb), std::end(m_dac_rgb), 0);
+	std::fill(std::begin(m_dac_pen), std::end(m_dac_pen), rgb_t::black());
+	save_item(NAME(m_dac_rgb));
+	save_item(NAME(m_dac_windex));
+	save_item(NAME(m_dac_wstep));
+	save_item(NAME(m_dac_rindex));
+	save_item(NAME(m_dac_rstep));
+	save_item(NAME(m_dac_mask));
+}
+
+void sbc3_state::device_post_load()
+{
+	for (int i = 0; i < 256; i++)
+		m_dac_pen[i] = rgb_t(pal6bit(m_dac_rgb[i * 3]), pal6bit(m_dac_rgb[i * 3 + 1]), pal6bit(m_dac_rgb[i * 3 + 2]));
 }
 
 /*
@@ -586,6 +731,19 @@ void sbc3_state::machine_reset()
 	static constexpr u32 cpu_clocks[4] = { 40'000'000, 25'000'000, 33'333'333, 50'000'000 };
 	m_maincpu->set_unscaled_clock(cpu_clocks[(m_config->read() >> 4) & 3]);
 	logerror("CPU clock %u Hz\n", m_maincpu->unscaled_clock());
+
+	// MC68882 FPU (configuration switch, applied at reset).  Without it,
+	// F-line instructions take the F-line trap, as on a board with an
+	// empty socket.  The CPU has already been reset by now, so if the
+	// setting changed, reset it again so the FPU starts in its reset
+	// state.
+	const bool fpu = BIT(m_config->read(), 7);
+	if (fpu != m_maincpu->get_fpu_enable())
+	{
+		m_maincpu->set_fpu_enable(fpu);
+		m_maincpu->reset();
+	}
+	logerror("FPU: %s\n", fpu ? "MC68882" : "none");
 
 	// RAM bank 1 (configuration switch; turning it off again needs a
 	// restart of MAME).
@@ -607,6 +765,22 @@ void sbc3_state::machine_reset()
 		m_hexdisp_mapped = true;
 	}
 	hexdisp_update();
+
+	// ACRTC-3 video card (configuration switch; taking it out again needs
+	// a restart of MAME).  Like the Hex Display, it decodes A16-A23 and
+	// the register-select lines only.  Not fitted: both pages keep their
+	// bus error.
+	if (BIT(m_config->read(), 8) && !m_acrtc_mapped)
+	{
+		space.install_readwrite_handler(ACRTC_BASE, ACRTC_BASE + 3, 0, 0xef00fffc, 0,
+				read16sm_delegate(*m_acrtc, FUNC(hd63484_device::read16)),
+				write16sm_delegate(*m_acrtc, FUNC(hd63484_device::write16)));
+		space.install_readwrite_handler(RAMDAC_BASE, RAMDAC_BASE + 7, 0, 0xef00fff8, 0,
+				read8sm_delegate(*this, FUNC(sbc3_state::dac_r)),
+				write8sm_delegate(*this, FUNC(sbc3_state::dac_w)), 0x00ff00ff);
+		m_acrtc_mapped = true;
+	}
+	logerror("ACRTC-3: %s\n", m_acrtc_mapped ? "fitted" : "not fitted");
 
 	// DUART inputs IP0-IP5 are jumpers: pulled up, and grounded when the
 	// jumper is fitted.  The monitor reads them at reset (IP2 fitted
@@ -658,6 +832,12 @@ static INPUT_PORTS_START( sbc3 )
 	PORT_CONFNAME(0x40, 0x00, "CF /CS1 on A4 (alternate status at $AE001C)")
 	PORT_CONFSETTING(   0x00, DEF_STR( No ))
 	PORT_CONFSETTING(   0x40, DEF_STR( Yes ))
+	PORT_CONFNAME(0x80, 0x00, "FPU")
+	PORT_CONFSETTING(   0x00, "None")
+	PORT_CONFSETTING(   0x80, "MC68882")
+	PORT_CONFNAME(0x100, 0x000, "ACRTC-3 video card at $AA0000")
+	PORT_CONFSETTING(    0x000, "Not fitted")
+	PORT_CONFSETTING(    0x100, "Fitted")
 	PORT_CONFNAME(0x30, 0x00, "CPU clock")
 	PORT_CONFSETTING(   0x10, "25 MHz")
 	PORT_CONFSETTING(   0x20, "33 MHz")
@@ -696,12 +876,22 @@ static DEVICE_INPUT_DEFAULTS_START( terminal )
 	DEVICE_INPUT_DEFAULTS( "RS232_STOPBITS", 0xff, RS232_STOPBITS_1 )
 DEVICE_INPUT_DEFAULTS_END
 
+// A serial keyboard on SER2 (the console's input when Mega-DOS has it on
+// the ACRTC-3's screen): 230400 baud, as Mega-DOS sets channel B.
+static DEVICE_INPUT_DEFAULTS_START( keyboard )
+	DEVICE_INPUT_DEFAULTS( "RS232_TXBAUD", 0xff, RS232_BAUD_230400 )
+	DEVICE_INPUT_DEFAULTS( "RS232_DATABITS", 0xff, RS232_DATABITS_8 )
+	DEVICE_INPUT_DEFAULTS( "RS232_PARITY", 0xff, RS232_PARITY_NONE )
+	DEVICE_INPUT_DEFAULTS( "RS232_STOPBITS", 0xff, RS232_STOPBITS_1 )
+DEVICE_INPUT_DEFAULTS_END
+
 void sbc3_state::sbc3(machine_config &config)
 {
 	M68030(config, m_maincpu, 40_MHz_XTAL);
 	m_maincpu->set_addrmap(AS_PROGRAM, &sbc3_state::mem_map);
 	m_maincpu->set_addrmap(m68000_base_device::AS_CPU_SPACE, &sbc3_state::cpu_space_map);
-	m_maincpu->set_fpu_enable(false);       // no 68881/68882 fitted
+	m_maincpu->set_fpu_enable(false);       // MC68882 socket empty unless
+	m_maincpu->set_fpu_68882(true);         // the configuration switch says so
 
 	RAM(config, m_ram).set_default_size("8M").set_extra_options("4M");
 
@@ -717,6 +907,7 @@ void sbc3_state::sbc3(machine_config &config)
 
 	rs232_port_device &rs232b(RS232_PORT(config, "rs232b", default_rs232_devices, nullptr));
 	rs232b.rxd_handler().set(m_duart, FUNC(xr68c681_device::rx_b_w));
+	rs232b.set_option_device_input_defaults("keyboard", DEVICE_INPUT_DEFAULTS_NAME(keyboard));
 
 	PIT68230(config, m_pit, 10_MHz_XTAL);
 	m_pit->timer_irq_callback().set(FUNC(sbc3_state::pit_tirq_w));
@@ -727,6 +918,17 @@ void sbc3_state::sbc3(machine_config &config)
 
 	ATA_INTERFACE(config, m_ata).options(ata_devices, "cf", nullptr, true);
 	m_ata->irq_handler().set(FUNC(sbc3_state::cf_irq_w));
+
+	// ACRTC-3 video card (mapped at reset if the configuration switch
+	// says it's fitted).  The ACRTC sets the screen's timing itself; this
+	// is VGA 640x480 until it does.
+	SCREEN(config, m_screen);
+	m_screen->set_raw(25.175_MHz_XTAL, 800, 120, 760, 525, 32, 512);
+	m_screen->set_screen_update(FUNC(sbc3_state::screen_update));
+
+	HD63484(config, m_acrtc, 25.175_MHz_XTAL / 4);
+	m_acrtc->set_screen(m_screen);
+	m_acrtc->set_addrmap(0, &sbc3_state::acrtc_vram_map);
 
 	config.set_default_layout(layout_sbc3);
 

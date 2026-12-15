@@ -121,6 +121,8 @@ public:
 	void set_emmu_enable(bool enable);
 	bool get_pmmu_enable() const {return m_pmmu_enabled;}
 	void set_fpu_enable(bool enable);
+	// FSAVE an MC68882-style (60-byte) rather than MC68881-style (28-byte) idle frame
+	void set_fpu_68882(bool is_68882) { m_fpu_68882 = is_68882; }
 	bool get_fpu_enable() const { return m_has_fpu; }
 	void set_buserror_details(u32 fault_addr, u8 rw, u8 fc, bool rerun = false);
 	void restart_this_instruction();
@@ -133,6 +135,7 @@ protected:
 						const device_type type, u32 prg_data_width, u32 prg_address_bits, address_map_constructor internal_map);
 
 	bool m_has_fpu;     /* Indicates if a FPU is available (yes on 030, 040, may be on 020) */
+	bool m_fpu_68882 = false; /* 68020/030 external FPU is an MC68882 (affects FSAVE frames) */
 
 	u32 m_cpu_type;     /* CPU Type: 68000, 68008, 68010, 68EC020, 68020, 68EC030, 68030, 68EC040, or 68040 */
 //

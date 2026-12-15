@@ -1669,13 +1669,37 @@ void duart_channel::write_chan_reg(int reg, uint8_t data)
 		break;
 
 	case 0x01: /* CSR */
+	{
 		CSR = data;
-		tx_baud_rate = m_uart->calc_baud(m_ch, false, data & 0xf);
-		rx_baud_rate = m_uart->calc_baud(m_ch, true, (data>>4) & 0xf);
-		//printf("%s ch %d CSR %02x Tx baud %d Rx baud %d\n", tag(), m_ch, data, tx_baud_rate, rx_baud_rate);
-		set_rcv_rate(rx_baud_rate);
-		set_tra_rate(tx_baud_rate);
+		const int new_tx = m_uart->calc_baud(m_ch, false, data & 0xf);
+		const int new_rx = m_uart->calc_baud(m_ch, true, (data>>4) & 0xf);
+		//printf("%s ch %d CSR %02x Tx baud %d Rx baud %d\n", tag(), m_ch, data, new_tx, new_rx);
+
+		// Only reprogram the serial clocks when the rate really changes.  CSR is
+		// re-evaluated on every ACR write and on XR68C681 extend-bit commands
+		// (often for the *other* channel), and set_tra_rate() aborts the character
+		// in the shift register, which would leave TxRDY/TxEMT clear forever.
+		if (new_rx != rx_baud_rate)
+		{
+			rx_baud_rate = new_rx;
+			set_rcv_rate(rx_baud_rate);
+		}
+		if (new_tx != tx_baud_rate)
+		{
+			const bool busy = !is_transmit_register_empty();
+			tx_baud_rate = new_tx;
+			set_tra_rate(tx_baud_rate);
+			if (busy)
+			{
+				// The character in flight was cut short; treat it as sent so the
+				// transmitter does not wedge (real silicon would garble it).
+				if (m_tx_enabled)
+					SR |= STATUS_TRANSMITTER_READY;
+				tra_complete();
+			}
+		}
 		break;
+	}
 
 	case 0x02: /* CR */
 		write_CR(data);
