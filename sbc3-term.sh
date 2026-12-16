@@ -21,10 +21,14 @@
 # CFCS1=1 wires the CF's /CS1 to A4: alternate status at $AE001C (default 0).
 # CFIRQ=1 wires the CF's INTRQ to IPL 4, auto-vectored (default 0).
 # ACRTC=1 fits the ACRTC-3 video card and opens a window for its screen
-#   (default 0: no card, no window).  The window is also a serial keyboard
-#   on SER2 (230400 baud).  To have Mega-DOS put its console on the screen
-#   (input from SER2, i.e. that window), fit jumper IP5 too:
+#   (default 0: no card, no window).  The window is also the keyboard on
+#   SER2.  To have Mega-DOS put its console on the screen (input from
+#   SER2, i.e. that window), fit jumper IP5 too:
 #           ACRTC=1 JUMPERS="0 1 2 5" ./sbc3-term.sh
+# KBD=ikbd (default) makes that keyboard the board's KEMOJO controller
+#   (Atari IKBD protocol, 9600 baud); KBD=serial makes it a plain ASCII
+#   serial keyboard at 230400 instead.  In the window, Scroll Lock (or
+#   Fn-Delete on a Mac) switches between typing and MAME's own keys.
 #
 # Ctrl-] quits.  Everything else (including Ctrl-C) goes to the SBC.
 # Set MAME=/path/to/sbc3 if the emulator isn't in the current directory.
@@ -40,6 +44,7 @@ FPU=${FPU:-0}
 CFCS1=${CFCS1:-0}
 CFIRQ=${CFIRQ:-0}
 ACRTC=${ACRTC:-0}
+KBD=${KBD:-ikbd}
 CFGDIR=${CFGDIR:-cfg-term}
 
 command -v socat >/dev/null 2>&1 || { echo "needs socat (apt install socat / brew install socat)" >&2; exit 1; }
@@ -94,7 +99,12 @@ case $CFIRQ in
 esac
 case $ACRTC in
 	0) acrtc=0; video="-video none"; ser2= ;;
-	1) acrtc=256; video="-window"; ser2="-rs232b keyboard" ;;
+	1) acrtc=256; video="-window"
+	   case $KBD in
+		ikbd) ser2="-rs232b ikbd" ;;
+		serial) ser2="-rs232b keyboard" ;;
+		*) echo "KBD must be ikbd or serial" >&2; exit 1 ;;
+	   esac ;;
 	*) echo "ACRTC must be 0 or 1" >&2; exit 1 ;;
 esac
 mkdir -p "$CFGDIR"
