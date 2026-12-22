@@ -120,6 +120,9 @@ public:
 	void set_hmmu_enable(int enable);
 	void set_emmu_enable(bool enable);
 	bool get_pmmu_enable() const {return m_pmmu_enabled;}
+	// The logical address of the access being made: what a bus error from
+	// outside the CPU (given the physical address) puts in the stack frame
+	u32 get_logical_address(u32 physical) const { return m_pmmu_enabled ? m_mmu_last_logical_addr : physical; }
 	void set_fpu_enable(bool enable);
 	// FSAVE an MC68882-style (60-byte) rather than MC68881-style (28-byte) idle frame
 	void set_fpu_68882(bool is_68882) { m_fpu_68882 = is_68882; }

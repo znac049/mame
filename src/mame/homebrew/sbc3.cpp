@@ -601,7 +601,10 @@ void sbc3_state::bus_error(u32 address, bool read)
 {
 	if (!machine().side_effects_disabled())
 	{
-		m_maincpu->set_buserror_details(address, read ? 1 : 0, m_maincpu->get_fc());
+		// The 68030 reports the logical address: with the MMU on, the
+		// one the program used, not the physical one decoded here
+		m_maincpu->set_buserror_details(m_maincpu->get_logical_address(address),
+				read ? 1 : 0, m_maincpu->get_fc());
 		m_maincpu->pulse_input_line(M68K_LINE_BUSERROR, attotime::zero);
 	}
 }
